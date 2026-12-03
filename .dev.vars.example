@@ -1,0 +1,3 @@
+# Local development environment variables for Wrangler
+# Copy this file to .dev.vars and customize if needed
+APP_ORIGIN=http://localhost:5173
