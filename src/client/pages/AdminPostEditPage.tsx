@@ -10,9 +10,10 @@ import {
   Trash2,
   ArrowRightLeft,
   CheckCircle2,
+  FilePlus2,
 } from "lucide-react";
 import { apiFetch, formatBytes } from "../lib/api";
-import { extractPdfMetadataAndThumbnail } from "../lib/pdf";
+import { appendFilesToPdf, extractPdfMetadataAndThumbnail } from "../lib/pdf";
 import { PdfPageViewer } from "../components/PdfPageViewer";
 import { MarkdownView } from "../components/MarkdownView";
 import type { AdminPostDetail, PostStatus } from "../../shared/types";
@@ -127,6 +128,45 @@ export function AdminPostEditPage() {
       flashNotice(`PDFをアップロードしました（全 ${totalPages} ページ）`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "PDFアップロードに失敗しました");
+    } finally {
+      setUploadingPdf(false);
+      e.target.value = "";
+    }
+  };
+
+  const handleAppendPages = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0 || !id || !post) return;
+    setUploadingPdf(true);
+    setError(null);
+    try {
+      const files = Array.from(fileList);
+      const existingUrl = post.has_pdf
+        ? `/api/posts/${encodeURIComponent(post.slug)}/file?v=${pdfVersion}`
+        : null;
+      const outputName = post.original_filename || `${post.slug}.pdf`;
+      const { mergedFile, addedPages, totalPages, thumbnailBlob } = await appendFilesToPdf(
+        existingUrl,
+        files,
+        outputName
+      );
+
+      const formData = new FormData();
+      formData.append("file", mergedFile);
+      formData.append("total_pages", String(totalPages));
+      if (thumbnailBlob) {
+        formData.append("thumbnail", new File([thumbnailBlob], "thumb.webp", { type: "image/webp" }));
+      }
+      await apiFetch(`/api/admin/posts/${id}/file`, {
+        method: "PUT",
+        body: formData,
+      });
+      setPdfVersion((v) => v + 1);
+      await loadPost();
+      setCurrentPage(totalPages - addedPages + 1);
+      flashNotice(`${addedPages} ページを末尾に追加しました（全 ${totalPages} ページ）`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "ページの追加に失敗しました");
     } finally {
       setUploadingPdf(false);
       e.target.value = "";
@@ -379,17 +419,38 @@ export function AdminPostEditPage() {
             )}
           </div>
 
-          <label className="w-full flex items-center justify-center gap-2 px-3 py-2.5 rounded border border-dashed border-[#58A6FF] bg-[#58A6FF]/10 hover:bg-[#58A6FF]/20 text-xs font-mono text-[#58A6FF] cursor-pointer transition-colors">
-            <Upload className="w-4 h-4" />
-            <span>{uploadingPdf ? "EXTRACTING & UPLOADING..." : post.has_pdf ? "REPLACE_PDF" : "UPLOAD_PDF"}</span>
-            <input
-              type="file"
-              accept="application/pdf,.pdf"
-              disabled={uploadingPdf}
-              onChange={handleUploadPdf}
-              className="hidden"
-            />
-          </label>
+          <div className="space-y-2">
+            <label className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded border border-dashed border-[#39D353] bg-[#39D353]/10 hover:bg-[#39D353]/20 text-xs font-mono text-[#39D353] cursor-pointer transition-colors">
+              <FilePlus2 className="w-4 h-4" />
+              <span>
+                {uploadingPdf
+                  ? "MERGING & UPLOADING..."
+                  : post.has_pdf
+                    ? "APPEND_PAGES (+PDF / JPEG / PNG)"
+                    : "ADD_PAGES (PDF / JPEG / PNG)"}
+              </span>
+              <input
+                type="file"
+                multiple
+                accept="application/pdf,.pdf,image/jpeg,.jpg,.jpeg,image/png,.png,image/webp,.webp"
+                disabled={uploadingPdf}
+                onChange={handleAppendPages}
+                className="hidden"
+              />
+            </label>
+
+            <label className="w-full flex items-center justify-center gap-2 px-3 py-1.5 rounded border border-[#30363D] bg-[#0D1117] hover:border-[#58A6FF] text-[11px] font-mono text-[#8B949E] hover:text-[#58A6FF] cursor-pointer transition-colors">
+              <Upload className="w-3.5 h-3.5" />
+              <span>{post.has_pdf ? "REPLACE_ALL_PDF (全体差し替え)" : "UPLOAD_PDF"}</span>
+              <input
+                type="file"
+                accept="application/pdf,.pdf"
+                disabled={uploadingPdf}
+                onChange={handleUploadPdf}
+                className="hidden"
+              />
+            </label>
+          </div>
         </div>
       </div>
 
