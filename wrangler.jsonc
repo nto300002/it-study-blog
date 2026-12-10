@@ -11,7 +11,8 @@
     }
   },
   "vars": {
-    "ADMIN_WHITELIST": "admin"
+    "ADMIN_WHITELIST": "admin",
+    "ALLOWED_ORIGINS": "https://it-study-blog.asobe.workers.dev,http://localhost:5173"
   },
   "assets": {
     "binding": "ASSETS",

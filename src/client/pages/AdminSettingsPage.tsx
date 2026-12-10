@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import QRCode from "qrcode";
+import { browserSupportsWebAuthn, startRegistration } from "@simplewebauthn/browser";
+import type { PublicKeyCredentialCreationOptionsJSON } from "@simplewebauthn/browser";
 import {
   ArrowLeft,
   Save,
@@ -14,10 +16,18 @@ import {
   ShieldCheck,
   ShieldAlert,
   Copy,
+  Fingerprint,
 } from "lucide-react";
 import { apiFetch, formatBytes } from "../lib/api";
 import { useApp } from "../context/AppContext";
-import type { AdminStats, LayoutMode, MfaStatus, PublicSettings, SessionInfo } from "../../shared/types";
+import type {
+  AdminStats,
+  LayoutMode,
+  MfaStatus,
+  PasskeyItem,
+  PublicSettings,
+  SessionInfo,
+} from "../../shared/types";
 
 export function AdminSettingsPage() {
   const { refreshSettings } = useApp();
@@ -26,6 +36,7 @@ export function AdminSettingsPage() {
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [mfa, setMfa] = useState<MfaStatus | null>(null);
+  const [passkeys, setPasskeys] = useState<PasskeyItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -43,6 +54,15 @@ export function AdminSettingsPage() {
   const [disableCode, setDisableCode] = useState("");
   const [mfaBusy, setMfaBusy] = useState(false);
 
+  // Passkey Management State
+  const [passkeyLabel, setPasskeyLabel] = useState("");
+  const [passkeyPassword, setPasskeyPassword] = useState("");
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [deletingPasskeyId, setDeletingPasskeyId] = useState<string | null>(null);
+  const [deletePasskeyPassword, setDeletePasskeyPassword] = useState("");
+
+  const webauthnSupported = typeof window !== "undefined" && browserSupportsWebAuthn();
+
   const flashNotice = (msg: string) => {
     setNotice(msg);
     setTimeout(() => setNotice((prev) => (prev === msg ? null : prev)), 3500);
@@ -51,15 +71,17 @@ export function AdminSettingsPage() {
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [settingsRes, sessionsRes, mfaRes] = await Promise.all([
+      const [settingsRes, sessionsRes, mfaRes, passkeysRes] = await Promise.all([
         apiFetch<{ settings: PublicSettings; stats: AdminStats }>("/api/admin/settings"),
         apiFetch<{ sessions: SessionInfo[] }>("/api/admin/security/sessions"),
         apiFetch<MfaStatus>("/api/admin/security/mfa"),
+        apiFetch<{ passkeys: PasskeyItem[] }>("/api/admin/security/passkeys"),
       ]);
       setSettings(settingsRes.settings);
       setStats(settingsRes.stats);
       setSessions(sessionsRes.sessions);
       setMfa(mfaRes);
+      setPasskeys(passkeysRes.passkeys);
     } catch (err) {
       setError(err instanceof Error ? err.message : "設定の読み込みに失敗しました");
     } finally {
@@ -195,6 +217,69 @@ export function AdminSettingsPage() {
       setError(err instanceof Error ? err.message : "MFAの無効化に失敗しました");
     } finally {
       setMfaBusy(false);
+    }
+  };
+
+  const handleRegisterPasskey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPasskeyBusy(true);
+    setError(null);
+    try {
+      const { challenge_id, options } = await apiFetch<{
+        challenge_id: string;
+        options: PublicKeyCredentialCreationOptionsJSON;
+      }>("/api/admin/security/passkeys/register/options", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: passkeyPassword }),
+      });
+
+      const attestation = await startRegistration({ optionsJSON: options });
+
+      await apiFetch("/api/admin/security/passkeys/register/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          challenge_id,
+          label: passkeyLabel.trim() || "Passkey Device",
+          response: attestation,
+        }),
+      });
+
+      setPasskeyLabel("");
+      setPasskeyPassword("");
+      await loadAll();
+      flashNotice("パスキーを登録しました");
+    } catch (err) {
+      if (err instanceof Error && err.name === "NotAllowedError") {
+        setError("パスキー登録がキャンセルされました");
+      } else {
+        setError(err instanceof Error ? err.message : "パスキーの登録に失敗しました");
+      }
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
+
+  const handleDeletePasskey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deletingPasskeyId) return;
+    setPasskeyBusy(true);
+    setError(null);
+    try {
+      await apiFetch(`/api/admin/security/passkeys/${encodeURIComponent(deletingPasskeyId)}`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: deletePasskeyPassword }),
+      });
+      setDeletingPasskeyId(null);
+      setDeletePasskeyPassword("");
+      await loadAll();
+      flashNotice("パスキーを削除しました");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "パスキーの削除に失敗しました");
+    } finally {
+      setPasskeyBusy(false);
     }
   };
 
@@ -440,6 +525,110 @@ export function AdminSettingsPage() {
           )}
         </div>
       )}
+
+      {/* Passkeys (Touch ID / Face ID) Card */}
+      <div className="border border-[#30363D] rounded-md bg-[#161B22] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-mono text-[#39D353]">
+            <Fingerprint className="w-4 h-4" />
+            <span>PASSKEYS // TOUCH ID & FACE ID ({passkeys.length})</span>
+          </div>
+          <span className="text-[11px] font-mono text-[#8B949E]">
+            登録・削除時は現在パスワードの再確認が必要です
+          </span>
+        </div>
+
+        {passkeys.length > 0 && (
+          <div className="space-y-2">
+            {passkeys.map((pk) => (
+              <div
+                key={pk.id}
+                className="p-3 rounded bg-[#0D1117] border border-[#30363D] space-y-2 text-xs font-mono"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[#F0F6FC] font-semibold">{pk.label}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-[#58A6FF]/15 border border-[#58A6FF]/40 text-[10px] text-[#58A6FF]">
+                        {pk.backed_up ? "SYNCED" : pk.device_type.toUpperCase()}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-[#8B949E] mt-0.5">
+                      CREATED: {pk.created_at} / LAST_USED: {pk.last_used_at || "NEVER"}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeletingPasskeyId(deletingPasskeyId === pk.id ? null : pk.id);
+                      setDeletePasskeyPassword("");
+                    }}
+                    className="p-1.5 rounded border border-[#30363D] text-[#8B949E] hover:text-[#F85149] hover:border-[#F85149] cursor-pointer"
+                    title="パスキーを削除"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {deletingPasskeyId === pk.id && (
+                  <form onSubmit={handleDeletePasskey} className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#21262D]">
+                    <input
+                      type="password"
+                      required
+                      placeholder="削除確認：現在のパスワード"
+                      value={deletePasskeyPassword}
+                      onChange={(e) => setDeletePasskeyPassword(e.target.value)}
+                      className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded bg-[#161B22] border border-[#30363D] text-xs font-mono text-[#E6EDF3]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={passkeyBusy}
+                      className="px-3 py-1.5 rounded border border-[#F85149]/60 bg-[#F85149]/15 text-xs font-mono text-[#F85149] cursor-pointer"
+                    >
+                      CONFIRM_DELETE
+                    </button>
+                  </form>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {webauthnSupported ? (
+          <form
+            onSubmit={handleRegisterPasskey}
+            className="grid grid-cols-1 sm:grid-cols-3 gap-2 p-3 rounded bg-[#0D1117] border border-[#30363D]"
+          >
+            <input
+              type="text"
+              placeholder="端末名（例: MacBook Touch ID）"
+              value={passkeyLabel}
+              onChange={(e) => setPasskeyLabel(e.target.value)}
+              className="px-3 py-2 rounded bg-[#161B22] border border-[#30363D] text-xs font-mono text-[#E6EDF3]"
+            />
+            <input
+              type="password"
+              required
+              placeholder="現在のパスワード（本人確認）"
+              value={passkeyPassword}
+              onChange={(e) => setPasskeyPassword(e.target.value)}
+              className="px-3 py-2 rounded bg-[#161B22] border border-[#30363D] text-xs font-mono text-[#E6EDF3]"
+            />
+            <button
+              type="submit"
+              disabled={passkeyBusy}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded bg-[#238636] hover:bg-[#2EA043] disabled:opacity-50 text-xs font-mono font-semibold text-white cursor-pointer"
+            >
+              <Fingerprint className="w-4 h-4" />
+              {passkeyBusy ? "REGISTERING..." : "ADD_PASSKEY"}
+            </button>
+          </form>
+        ) : (
+          <p className="text-xs font-mono text-[#8B949E]">
+            このブラウザ環境は WebAuthn（パスキー）に対応していません。
+          </p>
+        )}
+      </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Site Basic Settings */}

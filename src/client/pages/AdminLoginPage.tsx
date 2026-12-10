@@ -1,6 +1,8 @@
 import React, { useState } from "react";
 import { Navigate, useNavigate } from "react-router-dom";
-import { ShieldCheck, Lock, Terminal, KeyRound, ArrowLeft } from "lucide-react";
+import { browserSupportsWebAuthn, startAuthentication } from "@simplewebauthn/browser";
+import type { PublicKeyCredentialRequestOptionsJSON } from "@simplewebauthn/browser";
+import { ShieldCheck, Lock, Terminal, KeyRound, ArrowLeft, Fingerprint } from "lucide-react";
 import { apiFetch } from "../lib/api";
 import { useApp } from "../context/AppContext";
 
@@ -20,6 +22,9 @@ export function AdminLoginPage() {
   const [mfaCode, setMfaCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+
+  const webauthnSupported = typeof window !== "undefined" && browserSupportsWebAuthn();
 
   if (!authLoading && auth.authenticated) {
     return <Navigate to="/admin/posts" replace />;
@@ -48,6 +53,38 @@ export function AdminLoginPage() {
       setError(err instanceof Error ? err.message : "ログインに失敗しました");
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handlePasskeyLogin = async () => {
+    setError(null);
+    setPasskeyBusy(true);
+    try {
+      const { challenge_id, options } = await apiFetch<{
+        challenge_id: string;
+        options: PublicKeyCredentialRequestOptionsJSON;
+      }>("/api/admin/auth/passkey/options", {
+        method: "POST",
+      });
+
+      const assertion = await startAuthentication({ optionsJSON: options });
+
+      await apiFetch("/api/admin/auth/passkey/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ challenge_id, response: assertion }),
+      });
+
+      await refreshAuth();
+      navigate("/admin/posts", { replace: true });
+    } catch (err) {
+      if (err instanceof Error && err.name === "NotAllowedError") {
+        setError("パスキー認証がキャンセルされたか、この端末に登録済みのパスキーがありません。");
+      } else {
+        setError(err instanceof Error ? err.message : "パスキー認証に失敗しました");
+      }
+    } finally {
+      setPasskeyBusy(false);
     }
   };
 
@@ -83,7 +120,7 @@ export function AdminLoginPage() {
         </div>
 
         {!mfaToken ? (
-          <form onSubmit={handlePasswordSubmit} className="p-6 space-y-4">
+          <div className="p-6 space-y-5">
             <div className="space-y-1">
               <h1 className="text-lg font-bold text-[#F0F6FC]">管理者ログイン</h1>
               <p className="text-xs text-[#8B949E]">
@@ -97,39 +134,62 @@ export function AdminLoginPage() {
               </div>
             )}
 
-            <div className="space-y-1.5">
-              <label className="block text-xs font-mono text-[#8B949E]">USERNAME</label>
-              <input
-                type="text"
-                required
-                autoComplete="username"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                className="w-full px-3 py-2 rounded bg-[#0D1117] border border-[#30363D] text-sm font-mono text-[#E6EDF3] focus:outline-none focus:border-[#39D353]"
-              />
-            </div>
+            {webauthnSupported && (
+              <>
+                <button
+                  type="button"
+                  disabled={passkeyBusy || submitting}
+                  onClick={handlePasskeyLogin}
+                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded border border-[#39D353]/60 bg-[#39D353]/15 hover:bg-[#39D353]/25 disabled:opacity-50 text-sm font-mono font-semibold text-[#39D353] transition-colors cursor-pointer"
+                >
+                  <Fingerprint className="w-4 h-4" />
+                  {passkeyBusy ? "WAITING_FOR_BIOMETRICS..." : "PASSKEY_LOGIN (Touch ID / Face ID)"}
+                </button>
 
-            <div className="space-y-1.5">
-              <label className="block text-xs font-mono text-[#8B949E]">PASSWORD</label>
-              <input
-                type="password"
-                required
-                autoComplete="current-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full px-3 py-2 rounded bg-[#0D1117] border border-[#30363D] text-sm font-mono text-[#E6EDF3] focus:outline-none focus:border-[#39D353]"
-              />
-            </div>
+                <div className="relative flex items-center justify-center">
+                  <div className="w-full border-t border-[#30363D]" />
+                  <span className="px-3 bg-[#161B22] text-[10px] font-mono text-[#8B949E] absolute">
+                    OR PASSWORD
+                  </span>
+                </div>
+              </>
+            )}
 
-            <button
-              type="submit"
-              disabled={submitting}
-              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded bg-[#238636] hover:bg-[#2EA043] disabled:opacity-50 text-sm font-mono font-semibold text-white transition-colors cursor-pointer"
-            >
-              <Lock className="w-4 h-4" />
-              {submitting ? "AUTHENTICATING..." : "SIGN_IN"}
-            </button>
-          </form>
+            <form onSubmit={handlePasswordSubmit} className="space-y-4">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-mono text-[#8B949E]">USERNAME</label>
+                <input
+                  type="text"
+                  required
+                  autoComplete="username"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0D1117] border border-[#30363D] text-sm font-mono text-[#E6EDF3] focus:outline-none focus:border-[#39D353]"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-mono text-[#8B949E]">PASSWORD</label>
+                <input
+                  type="password"
+                  required
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="w-full px-3 py-2 rounded bg-[#0D1117] border border-[#30363D] text-sm font-mono text-[#E6EDF3] focus:outline-none focus:border-[#39D353]"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={submitting || passkeyBusy}
+                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded bg-[#238636] hover:bg-[#2EA043] disabled:opacity-50 text-sm font-mono font-semibold text-white transition-colors cursor-pointer"
+              >
+                <Lock className="w-4 h-4" />
+                {submitting ? "AUTHENTICATING..." : "SIGN_IN"}
+              </button>
+            </form>
+          </div>
         ) : (
           <form onSubmit={handleMfaSubmit} className="p-6 space-y-4">
             <div className="space-y-1">

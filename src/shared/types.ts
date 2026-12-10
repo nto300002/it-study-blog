@@ -84,3 +84,12 @@ export interface MfaStatus {
   recovery_codes_remaining: number;
   whitelist: string[];
 }
+
+export interface PasskeyItem {
+  id: string;
+  label: string;
+  device_type: string;
+  backed_up: boolean;
+  created_at: string;
+  last_used_at: string | null;
+}

@@ -17,6 +17,8 @@
     "sync:content:remote": "node scripts/sync-content.mjs --remote"
   },
   "dependencies": {
+    "@simplewebauthn/browser": "^14.2.0",
+    "@simplewebauthn/server": "^14.2.0",
     "dompurify": "^3.2.4",
     "highlight.js": "^11.11.1",
     "hono": "^4.7.5",

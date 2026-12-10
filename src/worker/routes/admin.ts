@@ -1,5 +1,22 @@
 import { Hono } from "hono";
-import type { AdminPostDetail, AdminStats, MfaStatus, PostAssetItem, PostPageItem, SessionInfo } from "../../shared/types";
+import {
+  generateAuthenticationOptions,
+  generateRegistrationOptions,
+  verifyAuthenticationResponse,
+  verifyRegistrationResponse,
+  type AuthenticationResponseJSON,
+  type AuthenticatorTransport,
+  type RegistrationResponseJSON,
+} from "@simplewebauthn/server";
+import type {
+  AdminPostDetail,
+  AdminStats,
+  MfaStatus,
+  PasskeyItem,
+  PostAssetItem,
+  PostPageItem,
+  SessionInfo,
+} from "../../shared/types";
 import {
   type AppVariables,
   checkLoginRateLimit,
@@ -20,6 +37,13 @@ import {
   generateTotpSecret,
   verifyTotpCode,
 } from "../lib/totp";
+import {
+  base64UrlToBytes,
+  bytesToBase64Url,
+  consumeWebAuthnChallenge,
+  resolveAllowedWebAuthnOrigin,
+  storeWebAuthnChallenge,
+} from "../lib/webauthn";
 import { getPublicSettings, getTagsByPostIds, queryPosts, syncPostTags } from "../lib/posts";
 
 const MAX_PDF_BYTES = 50 * 1024 * 1024; // 50MB
@@ -200,6 +224,142 @@ adminRoutes.get("/auth/me", async (c) => {
   return c.json({
     authenticated: true,
     user: { id: auth.userId, username: auth.username },
+  });
+});
+
+// --- Public-accessible Passkey Authentication Endpoints (Whitelist + Rate Limit + ALLOWED_ORIGINS) ---
+
+adminRoutes.post("/auth/passkey/options", async (c) => {
+  const originInfo = resolveAllowedWebAuthnOrigin(c);
+  if (!originInfo) {
+    return c.json({ error: "Forbidden: 許可されていないオリジンからのパスキー要求です" }, 403);
+  }
+
+  const rate = await checkLoginRateLimit(c, "__passkey__");
+  if (!rate.allowed) {
+    return c.json(
+      {
+        error: `認証試行回数が上限に達しました。約${Math.ceil((rate.retryAfterSeconds ?? 60) / 60)}分後に再試行してください。`,
+      },
+      429
+    );
+  }
+
+  const options = await generateAuthenticationOptions({
+    rpID: originInfo.expectedRPID,
+    userVerification: "required",
+  });
+
+  const challengeId = await storeWebAuthnChallenge(c, null, options.challenge, "authentication");
+  return c.json({ challenge_id: challengeId, options });
+});
+
+adminRoutes.post("/auth/passkey/verify", async (c) => {
+  const originInfo = resolveAllowedWebAuthnOrigin(c);
+  if (!originInfo) {
+    return c.json({ error: "Forbidden: 許可されていないオリジンからのパスキー検証です" }, 403);
+  }
+
+  const rate = await checkLoginRateLimit(c, "__passkey__");
+  if (!rate.allowed) {
+    return c.json(
+      {
+        error: `認証試行回数が上限に達しました。約${Math.ceil((rate.retryAfterSeconds ?? 60) / 60)}分後に再試行してください。`,
+      },
+      429
+    );
+  }
+
+  const body = await safeJson<{ challenge_id: string; response: AuthenticationResponseJSON }>(c.req);
+  const challengeId = (body.challenge_id ?? "").trim();
+  const response = body.response;
+
+  if (!challengeId || !response?.id) {
+    return c.json({ error: "パスキー認証データが不正です" }, 400);
+  }
+
+  // Atomic one-time challenge consumption
+  const consumed = await consumeWebAuthnChallenge(c.env.DB, challengeId, "authentication");
+  if (!consumed) {
+    await recordFailedLogin(c, rate.ipHash, "__passkey__");
+    return c.json({ error: "認証チャレンジの有効期限が切れました。もう一度お試しください。" }, 401);
+  }
+
+  const passkeyRow = await c.env.DB.prepare(
+    `SELECT pk.id, pk.user_id, pk.credential_id, pk.public_key, pk.counter, pk.transports_json, u.username
+     FROM passkeys pk
+     INNER JOIN users u ON u.id = pk.user_id
+     WHERE pk.credential_id = ?
+     LIMIT 1`
+  )
+    .bind(response.id)
+    .first<{
+      id: string;
+      user_id: string;
+      credential_id: string;
+      public_key: string;
+      counter: number;
+      transports_json: string | null;
+      username: string;
+    }>();
+
+  if (!passkeyRow) {
+    await recordFailedLogin(c, rate.ipHash, "__passkey__");
+    return c.json({ error: "登録されていないパスキーです" }, 401);
+  }
+
+  if (!isWhitelistedUsername(c.env, passkeyRow.username)) {
+    return c.json({ error: "このアカウントはホワイトリストに登録されていません" }, 403);
+  }
+
+  let transports: AuthenticatorTransport[] | undefined;
+  try {
+    const parsed = passkeyRow.transports_json ? JSON.parse(passkeyRow.transports_json) : null;
+    if (Array.isArray(parsed)) transports = parsed as AuthenticatorTransport[];
+  } catch {
+    transports = undefined;
+  }
+
+  let verification;
+  try {
+    verification = await verifyAuthenticationResponse({
+      response,
+      expectedChallenge: consumed.challenge,
+      expectedOrigin: originInfo.expectedOrigin,
+      expectedRPID: originInfo.expectedRPID,
+      requireUserVerification: true,
+      credential: {
+        id: passkeyRow.credential_id,
+        publicKey: base64UrlToBytes(passkeyRow.public_key),
+        counter: passkeyRow.counter,
+        transports,
+      },
+    });
+  } catch {
+    await recordFailedLogin(c, rate.ipHash, "__passkey__");
+    return c.json({ error: "パスキー署名の検証に失敗しました" }, 401);
+  }
+
+  if (!verification.verified) {
+    await recordFailedLogin(c, rate.ipHash, "__passkey__");
+    return c.json({ error: "パスキー認証に失敗しました" }, 401);
+  }
+
+  const { newCounter, credentialBackedUp } = verification.authenticationInfo;
+  await c.env.DB.prepare(
+    `UPDATE passkeys
+     SET counter = ?, backed_up = ?, last_used_at = datetime('now')
+     WHERE id = ?`
+  )
+    .bind(newCounter, credentialBackedUp ? 1 : 0, passkeyRow.id)
+    .run();
+
+  await resetFailedLogin(c, rate.ipHash, "__passkey__");
+  await createSession(c, passkeyRow.user_id);
+
+  return c.json({
+    authenticated: true,
+    user: { id: passkeyRow.user_id, username: passkeyRow.username },
   });
 });
 
@@ -958,6 +1118,180 @@ adminRoutes.post("/security/mfa/disable", async (c) => {
      WHERE id = ?`
   )
     .bind(auth.userId)
+    .run();
+
+  return c.json({ ok: true });
+});
+
+// --- Passkey Management (Authenticated Admin + Step-Up Password Re-Auth) ---
+
+adminRoutes.get("/security/passkeys", async (c) => {
+  const auth = c.get("auth")!;
+  const { results } = await c.env.DB.prepare(
+    `SELECT id, label, device_type, backed_up, created_at, last_used_at
+     FROM passkeys
+     WHERE user_id = ?
+     ORDER BY created_at DESC`
+  )
+    .bind(auth.userId)
+    .all<{
+      id: string;
+      label: string;
+      device_type: string;
+      backed_up: number;
+      created_at: string;
+      last_used_at: string | null;
+    }>();
+
+  const passkeys: PasskeyItem[] = results.map((r) => ({
+    id: r.id,
+    label: r.label,
+    device_type: r.device_type,
+    backed_up: r.backed_up === 1,
+    created_at: r.created_at,
+    last_used_at: r.last_used_at,
+  }));
+
+  return c.json({ passkeys });
+});
+
+adminRoutes.post("/security/passkeys/register/options", async (c) => {
+  const auth = c.get("auth")!;
+  const originInfo = resolveAllowedWebAuthnOrigin(c);
+  if (!originInfo) {
+    return c.json({ error: "Forbidden: 許可されていないオリジンです" }, 403);
+  }
+
+  // Step-up re-authentication with current password
+  const body = await safeJson<{ password: string }>(c.req);
+  const password = body.password ?? "";
+  const user = await c.env.DB.prepare(`SELECT password_hash FROM users WHERE id = ? LIMIT 1`)
+    .bind(auth.userId)
+    .first<{ password_hash: string }>();
+
+  if (!user || !(await verifyPassword(password, user.password_hash))) {
+    return c.json({ error: "現在のパスワードが正しくありません" }, 401);
+  }
+
+  const existing = await c.env.DB.prepare(
+    `SELECT credential_id, transports_json FROM passkeys WHERE user_id = ?`
+  )
+    .bind(auth.userId)
+    .all<{ credential_id: string; transports_json: string | null }>();
+
+  const excludeCredentials = existing.results.map((r) => {
+    let transports: AuthenticatorTransport[] | undefined;
+    try {
+      const parsed = r.transports_json ? JSON.parse(r.transports_json) : null;
+      if (Array.isArray(parsed)) transports = parsed as AuthenticatorTransport[];
+    } catch {
+      transports = undefined;
+    }
+    return { id: r.credential_id, transports };
+  });
+
+  const settings = await getPublicSettings(c.env.DB);
+  const options = await generateRegistrationOptions({
+    rpName: settings.site_title.slice(0, 40) || "CYBER.DOCS",
+    rpID: originInfo.expectedRPID,
+    userName: auth.username,
+    userID: new Uint8Array(new TextEncoder().encode(auth.userId)),
+    attestationType: "none",
+    excludeCredentials,
+    authenticatorSelection: {
+      residentKey: "preferred",
+      userVerification: "required",
+    },
+  });
+
+  const challengeId = await storeWebAuthnChallenge(c, auth.userId, options.challenge, "registration");
+  return c.json({ challenge_id: challengeId, options });
+});
+
+adminRoutes.post("/security/passkeys/register/verify", async (c) => {
+  const auth = c.get("auth")!;
+  const originInfo = resolveAllowedWebAuthnOrigin(c);
+  if (!originInfo) {
+    return c.json({ error: "Forbidden: 許可されていないオリジンです" }, 403);
+  }
+
+  const body = await safeJson<{
+    challenge_id: string;
+    label: string;
+    response: RegistrationResponseJSON;
+  }>(c.req);
+  const challengeId = (body.challenge_id ?? "").trim();
+  const label = (body.label ?? "").trim().slice(0, 80) || "Passkey Device";
+  const response = body.response;
+
+  if (!challengeId || !response) {
+    return c.json({ error: "パスキー登録データが不正です" }, 400);
+  }
+
+  const consumed = await consumeWebAuthnChallenge(c.env.DB, challengeId, "registration");
+  if (!consumed || consumed.user_id !== auth.userId) {
+    return c.json({ error: "登録チャレンジの有効期限が切れました。もう一度お試しください。" }, 400);
+  }
+
+  let verification;
+  try {
+    verification = await verifyRegistrationResponse({
+      response,
+      expectedChallenge: consumed.challenge,
+      expectedOrigin: originInfo.expectedOrigin,
+      expectedRPID: originInfo.expectedRPID,
+      requireUserVerification: true,
+    });
+  } catch {
+    return c.json({ error: "パスキーの登録検証に失敗しました" }, 400);
+  }
+
+  if (!verification.verified || !verification.registrationInfo) {
+    return c.json({ error: "パスキーの登録検証に失敗しました" }, 400);
+  }
+
+  const { credential, credentialDeviceType, credentialBackedUp } = verification.registrationInfo;
+  const passkeyId = crypto.randomUUID();
+  const publicKeyB64 = bytesToBase64Url(credential.publicKey);
+  const transportsJson = credential.transports ? JSON.stringify(credential.transports) : null;
+
+  await c.env.DB.prepare(
+    `INSERT INTO passkeys (id, user_id, credential_id, public_key, counter, device_type, backed_up, transports_json, label, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
+  )
+    .bind(
+      passkeyId,
+      auth.userId,
+      credential.id,
+      publicKeyB64,
+      credential.counter,
+      credentialDeviceType,
+      credentialBackedUp ? 1 : 0,
+      transportsJson,
+      label
+    )
+    .run();
+
+  return c.json({ ok: true, id: passkeyId }, 201);
+});
+
+adminRoutes.delete("/security/passkeys/:id", async (c) => {
+  const auth = c.get("auth")!;
+  const passkeyId = c.req.param("id");
+  const body = await safeJson<{ password: string }>(c.req);
+  const password = body.password ?? "";
+
+  // Step-up re-authentication with current password
+  const user = await c.env.DB.prepare(`SELECT password_hash FROM users WHERE id = ? LIMIT 1`)
+    .bind(auth.userId)
+    .first<{ password_hash: string }>();
+
+  if (!user || !(await verifyPassword(password, user.password_hash))) {
+    return c.json({ error: "現在のパスワードが正しくありません" }, 401);
+  }
+
+  await c.env.DB.prepare(`DELETE FROM passkeys WHERE id = ? AND user_id = ?`)
+    .bind(passkeyId, auth.userId)
     .run();
 
   return c.json({ ok: true });
