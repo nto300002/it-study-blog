@@ -12,7 +12,9 @@
     "typecheck": "tsc -b",
     "db:migrate:local": "wrangler d1 migrations apply tech-study-blog-db --local",
     "db:migrate:remote": "wrangler d1 migrations apply tech-study-blog-db --remote",
-    "seed:admin": "node scripts/seed-admin.mjs"
+    "seed:admin": "node scripts/seed-admin.mjs",
+    "sync:content": "node scripts/sync-content.mjs",
+    "sync:content:remote": "node scripts/sync-content.mjs --remote"
   },
   "dependencies": {
     "dompurify": "^3.2.4",

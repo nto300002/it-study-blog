@@ -1,0 +1,46 @@
+name: Sync Content to Cloudflare D1 & R2
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "content/**"
+      - "scripts/sync-content.mjs"
+  workflow_dispatch:
+    inputs:
+      slug:
+        description: "特定の記事スラッグのみ同期（空欄ですべて同期）"
+        required: false
+        default: ""
+
+concurrency:
+  group: sync-content
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Sync content to Cloudflare D1 & R2
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "${{ github.event.inputs.slug }}" ]; then
+            node scripts/sync-content.mjs --remote --slug="${{ github.event.inputs.slug }}"
+          else
+            node scripts/sync-content.mjs --remote
+          fi
