@@ -13,6 +13,7 @@ import { apiFetch } from "../lib/api";
 import { useApp } from "../context/AppContext";
 import { PdfPageViewer } from "../components/PdfPageViewer";
 import { MarkdownView } from "../components/MarkdownView";
+import { ExportForAiMenu } from "../components/ExportForAiMenu";
 import type { LayoutMode, PostDetail } from "../../shared/types";
 
 export function PostViewPage() {
@@ -158,6 +159,8 @@ export function PostViewPage() {
             {hideEmptyMd ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
             AUTO_HIDE_EMPTY
           </button>
+
+          <ExportForAiMenu slug={post.slug} hasPdf={post.has_pdf} />
 
           {auth.authenticated && (
             <Link

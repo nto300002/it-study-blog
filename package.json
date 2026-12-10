@@ -20,6 +20,7 @@
     "@simplewebauthn/browser": "^14.2.0",
     "@simplewebauthn/server": "^14.2.0",
     "dompurify": "^3.2.4",
+    "fflate": "^0.8.4",
     "highlight.js": "^11.11.1",
     "hono": "^4.7.5",
     "lucide-react": "^0.483.0",

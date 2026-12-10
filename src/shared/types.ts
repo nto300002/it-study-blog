@@ -85,6 +85,31 @@ export interface MfaStatus {
   whitelist: string[];
 }
 
+export interface PostExportPayload {
+  slug: string;
+  title: string;
+  description: string;
+  tags: string[];
+  total_pages: number;
+  status: PostStatus;
+  published_at: string | null;
+  updated_at: string;
+  url: string;
+  has_pdf: boolean;
+  original_filename: string | null;
+  pages: Array<{
+    page_number: number;
+    markdown_content: string;
+    updated_at: string;
+  }>;
+  assets: Array<{
+    id: string;
+    mime_type: string;
+    size_bytes: number;
+  }>;
+  combined_markdown: string;
+}
+
 export interface PasskeyItem {
   id: string;
   label: string;
