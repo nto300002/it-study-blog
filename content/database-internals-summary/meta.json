@@ -1,0 +1,6 @@
+{
+  "title": "詳細データベースをまとめる（DBMS・Index Only Scan・アーキテクチャ・MVCC）",
+  "description": "『詳細データベース』の学習まとめ。DBMSの選定・クエリタイプ・Index Only Scan・DBMSアーキテクチャ・実行計画・MVCCを図解スライドで整理。",
+  "tags": ["詳細データベース(本)", "DBMS", "SQL"],
+  "status": "published"
+}
