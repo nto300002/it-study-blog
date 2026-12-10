@@ -1,0 +1,6 @@
+{
+  "title": "AI開発におけるcloudflare連携と自動化",
+  "description": "Web開発に馴染みのないITエンジニア向けに、AIエージェント（Codex / Antigravity / Claude Code）× GitHub Actions × Cloudflare（Workers / D1 / R2）の連携・権限設定・環境変数・CI/CDスクリプト化によるトークン節約術をチュートリアル形式で解説。",
+  "tags": ["AI", "cloudflare", "自動化", "Nextjs", "React", "アプリ開発"],
+  "status": "published"
+}
